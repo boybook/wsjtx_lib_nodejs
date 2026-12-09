@@ -26,33 +26,19 @@
 
 平台做法与所用工具
 
-1) macOS（使用 `dylibbundler`）
+1) macOS（静态链接，最低 macOS 14.0）
 
-- 依赖：`brew install dylibbundler`
-- 执行要点：
-  - 仅声明 Homebrew 的搜索目录，避免复制系统库：
-    - `/opt/homebrew/opt/fftw/lib`、`/opt/homebrew/opt/gcc@14/lib/gcc/14`（Intel 则 `/usr/local/opt/...`）。
-  - 目标目录：`prebuilds/darwin-*`（与 .node 同级），前缀：`@loader_path/`。
-- 示例命令：
-```
-dylibbundler \
-  -x prebuilds/darwin-arm64/wsjtx_lib_nodejs.node \
-  -d prebuilds/darwin-arm64 \
-  -p "@loader_path/" \
-  -s /opt/homebrew/opt/fftw/lib \
-  -s /opt/homebrew/opt/gcc/lib/gcc/current \
-  -s /opt/homebrew/opt/gcc@14/lib/gcc/14 \
-  -s /usr/local/opt/fftw/lib \
-  -s /usr/local/opt/gcc/lib/gcc/current \
-  -s /usr/local/opt/gcc@14/lib/gcc/14 \
-  -b
-```
-- 验证：
-```
-otool -L prebuilds/darwin-arm64/wsjtx_lib_nodejs.node
-otool -l prebuilds/darwin-arm64/wsjtx_lib_nodejs.node | grep -A2 LC_RPATH
-```
-应看到 `@loader_path/libfftw3f.3.dylib` 等（同级目录），无 Homebrew 绝对路径，且同一个 `LC_RPATH` 不应重复出现。
+- 支持基线：发布的 macOS 预构建最低支持 macOS 14.0（`MACOS_DEPLOYMENT_TARGET`），arm64 与 x64 相同。
+- 不链接 Homebrew 的任何库。Homebrew bottle 按 runner 自身的系统版本编译（当前 arm64 runner 为 macOS 26），链接进来就会把最低版本抬到 26。
+- 依赖来源由 `scripts/macos-build-deps.sh` 准备（CI 与本地共用，下载均校验 sha256）：
+  - gfortran：R 项目的 macOS 工具链（`R-macos/gcc-14-branch`，运行时面向 macOS 11）。直接使用 `<triple>-gfortran`，不需要安装到 `/opt/gfortran`。
+  - FFTW：从源码编译为静态库，单精度、线程、Fortran 接口（wsjtx 调用 `sfftw_*`）。
+- 链接方式：FFTW、`libgfortran`、`libquadmath`、`libgcc` 全部静态链接进 `libwsjtx_core.dylib`；预构建只有 `wsjtx_lib_nodejs.node` 与 `libwsjtx_core.dylib` 两个文件，rpath 只有 `@loader_path`。
+- 构建期防护：
+  - `libwsjtx_core` 不使用 cmake-js 的 `-undefined dynamic_lookup`，缺失符号在链接时失败，而不是在首次解码时崩溃。
+  - 链接日志出现 `was built for newer macOS version` 即失败：静态库里的旧目标文件会让产物的 minos 标记低于它实际需要的版本。
+  - `scripts/check-macos-prebuild.sh` 检查每个 Mach-O 的 minos 不高于目标版本，且只依赖系统库或同目录文件。
+- 本地开发可以继续用 `brew install cmake fftw boost gcc pkg-config` 构建（Homebrew 也提供静态库），但这样的产物只适用于本机，不能用于发布。
 
 2) Linux（使用 `patchelf` + `ldd`）
 

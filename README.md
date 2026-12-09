@@ -68,7 +68,8 @@ Only needed if prebuilt binaries are not available for your platform.
 #### macOS
 
 ```bash
-# Install dependencies using Homebrew
+# Install dependencies using Homebrew (local development builds only; release
+# prebuilds use scripts/macos-build-deps.sh, see docs/prebuilt-bundling.md)
 brew install cmake fftw boost gcc pkg-config
 
 # Clone and build
