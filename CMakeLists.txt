@@ -20,11 +20,26 @@ if(DEFINED CMAKE_TOOLCHAIN_FILE AND CMAKE_TOOLCHAIN_FILE MATCHES "vcpkg")
     set(VCPKG_MANIFEST_INSTALL OFF CACHE BOOL "" FORCE)
 endif()
 
+# macOS baseline. Must be set before project(). Every Mach-O we ship, and every
+# static archive linked into it, targets this version, so the prebuild does not
+# silently inherit the build host's macOS version.
+if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "14.0" CACHE STRING "Minimum macOS version")
+endif()
+
 # Project languages depend on build mode
 if(WSJTX_BUILD_NODE_ONLY)
     project(wsjtx_lib_nodejs LANGUAGES C CXX)
 else()
     project(wsjtx_lib_nodejs LANGUAGES C CXX Fortran)
+endif()
+
+# cmake-js passes "-undefined dynamic_lookup" in CMAKE_SHARED_LINKER_FLAGS. Only
+# the .node module needs it (Node's symbols resolve at load time). Applied to
+# wsjtx_core it hides missing FFTW/Fortran symbols until the first decode
+# crashes, so it is moved onto the .node target below.
+if(APPLE)
+    string(REPLACE "-undefined dynamic_lookup" "" CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS}")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -194,8 +209,15 @@ if(UNIX AND NOT APPLE)
     find_library(FFTW3F_THREADS_LIB NAMES fftw3f_threads
         PATHS /usr/lib /usr/local/lib /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu)
 elseif(APPLE)
-    find_library(FFTW3F_THREADS_LIB NAMES fftw3f_threads
-        PATHS /opt/homebrew/lib /usr/local/lib NO_DEFAULT_PATH)
+    # Static archives only: the prebuild must not depend on a dylib whose
+    # minimum macOS version comes from whichever machine built it.
+    find_library(FFTW3F_STATIC_LIB NAMES libfftw3f.a
+        PATHS ${FFTW3F_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    find_library(FFTW3F_THREADS_LIB NAMES libfftw3f_threads.a
+        PATHS ${FFTW3F_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    if(NOT FFTW3F_STATIC_LIB)
+        message(FATAL_ERROR "libfftw3f.a not found in '${FFTW3F_LIBRARY_DIRS}'; macOS builds link FFTW statically")
+    endif()
 elseif(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU")
     execute_process(COMMAND pkg-config --exists fftw3f RESULT_VARIABLE _r OUTPUT_QUIET ERROR_QUIET)
     if(_r EQUAL 0)
@@ -203,7 +225,14 @@ elseif(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU")
     endif()
 endif()
 
-if(FFTW3F_THREADS_LIB)
+if(APPLE)
+    set(FFTW3F_LIBRARIES "${FFTW3F_STATIC_LIB}")
+endif()
+
+if(FFTW3F_THREADS_LIB AND APPLE)
+    set(FFTW_THREADS_LIBRARIES "${FFTW3F_THREADS_LIB}")
+    set(FFTW_HAS_THREADS TRUE)
+elseif(FFTW3F_THREADS_LIB)
     set(FFTW_THREADS_LIBRARIES fftw3f_threads)
     set(FFTW_HAS_THREADS TRUE)
 else()
@@ -225,28 +254,22 @@ else()
     find_package(Boost REQUIRED)
 endif()
 
-# macOS: find gfortran library path
-if(APPLE)
-    find_program(GFORTRAN_EXECUTABLE
-        NAMES gfortran gfortran-14 gfortran-13 gfortran-12 gfortran-11
-        PATHS /opt/homebrew/bin /usr/local/bin)
-    if(NOT GFORTRAN_EXECUTABLE)
-        find_program(GFORTRAN_EXECUTABLE NAMES gfortran gfortran-14 gfortran-13 gfortran-12)
-    endif()
-    if(GFORTRAN_EXECUTABLE)
-        execute_process(COMMAND ${GFORTRAN_EXECUTABLE} --print-file-name=libgfortran.dylib
-            OUTPUT_VARIABLE GFORTRAN_LIB_PATH OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-        if(GFORTRAN_LIB_PATH AND NOT GFORTRAN_LIB_PATH STREQUAL "libgfortran.dylib")
-            get_filename_component(GFORTRAN_LIB_DIR "${GFORTRAN_LIB_PATH}" DIRECTORY)
-            link_directories(${GFORTRAN_LIB_DIR})
+# macOS: link the Fortran runtime statically, from the same compiler that built
+# the Fortran objects, so no libgfortran/libquadmath/libgcc_s dylib is shipped.
+if(APPLE AND NOT WSJTX_BUILD_NODE_ONLY)
+    set(GFORTRAN_STATIC_LIBRARIES "")
+    foreach(_rt libgfortran.a libquadmath.a libgcc.a)
+        execute_process(COMMAND ${CMAKE_Fortran_COMPILER} --print-file-name=${_rt}
+            OUTPUT_VARIABLE _rt_path OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if(NOT _rt_path OR NOT IS_ABSOLUTE "${_rt_path}" OR NOT EXISTS "${_rt_path}")
+            message(FATAL_ERROR "${_rt} not found for ${CMAKE_Fortran_COMPILER}; macOS builds link the Fortran runtime statically")
         endif()
-        execute_process(COMMAND ${GFORTRAN_EXECUTABLE} --print-file-name=libgcc_s.1.dylib
-            OUTPUT_VARIABLE LIBGCC_S_PATH OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-        if(LIBGCC_S_PATH AND NOT LIBGCC_S_PATH STREQUAL "libgcc_s.1.dylib")
-            get_filename_component(LIBGCC_S_DIR "${LIBGCC_S_PATH}" DIRECTORY)
-            link_directories(${LIBGCC_S_DIR})
-        endif()
-    endif()
+        list(APPEND GFORTRAN_STATIC_LIBRARIES "${_rt_path}")
+    endforeach()
+    # CMake otherwise appends -lgfortran -lquadmath when a C++ target links
+    # Fortran objects, and ld resolves those to the dylibs.
+    list(REMOVE_ITEM CMAKE_Fortran_IMPLICIT_LINK_LIBRARIES gfortran quadmath gcc gcc_s gcc_s.1 gcc_s.1.1)
+    message(STATUS "Static Fortran runtime: ${GFORTRAN_STATIC_LIBRARIES}")
 endif()
 
 # Include directories
@@ -286,10 +309,8 @@ target_link_libraries(wsjtx_core PRIVATE wsjtx_lib)
 # Platform-specific linking for wsjtx_core
 if(APPLE)
     target_link_libraries(wsjtx_core PRIVATE
-        ${FFTW3F_LIBRARIES} "-framework Accelerate" gfortran gcc_s.1)
-    if(FFTW_HAS_THREADS)
-        target_link_libraries(wsjtx_core PRIVATE fftw3f_threads)
-    endif()
+        ${FFTW_THREADS_LIBRARIES} ${FFTW3F_LIBRARIES}
+        ${GFORTRAN_STATIC_LIBRARIES} "-framework Accelerate")
 elseif(UNIX)
     target_link_libraries(wsjtx_core PRIVATE
         ${FFTW3F_LIBRARIES} gfortran gcc_s pthread)
@@ -300,9 +321,13 @@ elseif(WIN32)
     # Static-link ALL non-system dependencies so wsjtx_core.dll only depends
     # on Windows system DLLs (KERNEL32.dll, msvcrt.dll). This prevents DLL
     # conflicts when the user's PATH contains a different MinGW installation.
+    # The linker also writes the DLL's export table as a .def file, from which
+    # CI makes the MSVC import library used by the .node build. MSYS2 no
+    # longer ships gendef for MINGW64.
     target_link_options(wsjtx_core PRIVATE
         -static-libgcc
         -static-libstdc++
+        "-Wl,--output-def,${CMAKE_BINARY_DIR}/Release/wsjtx_core.def"
     )
     target_link_libraries(wsjtx_core PRIVATE
         -Wl,-Bstatic
@@ -394,6 +419,18 @@ endif()
 
 # Link wsjtx_core (not wsjtx_lib directly)
 target_link_libraries(${PROJECT_NAME} PRIVATE wsjtx_core)
+if(APPLE)
+    target_link_options(${PROJECT_NAME} PRIVATE "LINKER:-undefined,dynamic_lookup")
+endif()
+
+# macOS: the prebuild ships .node and libwsjtx_core.dylib side by side, so the
+# only rpath either needs is their own directory. No build-machine paths.
+if(APPLE)
+    set_target_properties(${PROJECT_NAME} wsjtx_core PROPERTIES
+        BUILD_WITH_INSTALL_RPATH ON
+        INSTALL_RPATH "@loader_path"
+    )
+endif()
 
 # Node.js library
 if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "GNU")

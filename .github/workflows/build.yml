@@ -9,6 +9,8 @@ on:
 
 env:
   NODE_VERSION: '20'
+  # Lowest macOS the prebuilds support. Every shipped Mach-O is checked against it.
+  MACOS_DEPLOYMENT_TARGET: '14.0'
 
 permissions:
   contents: read
@@ -119,17 +121,25 @@ jobs:
             '
           sudo chown -R "$(id -u):$(id -g)" prebuilds build dist node_modules package-lock.json 2>/dev/null || true
 
-      # macOS dependencies
+      # macOS dependencies. Nothing linked into the prebuild comes from Homebrew:
+      # its bottles target the runner's own macOS version. Boost is headers only.
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install cmake fftw boost gcc pkg-config dylibbundler
-          BREW_PREFIX=$([[ "${{ matrix.arch }}" == "arm64" ]] && echo "/opt/homebrew" || echo "/usr/local")
-          echo "${BREW_PREFIX}/bin" >> $GITHUB_PATH
-          GFORTRAN_PATH=$(find ${BREW_PREFIX}/bin -name "gfortran*" | head -1)
-          echo "FC=$GFORTRAN_PATH" >> $GITHUB_ENV
-          echo "CMAKE_Fortran_COMPILER=$GFORTRAN_PATH" >> $GITHUB_ENV
-          echo "LIBRARY_PATH=${BREW_PREFIX}/lib:$LIBRARY_PATH" >> $GITHUB_ENV
+          brew install cmake boost pkg-config
+          echo "MACOSX_DEPLOYMENT_TARGET=${{ env.MACOS_DEPLOYMENT_TARGET }}" >> $GITHUB_ENV
+          echo "SDKROOT=$(xcrun --show-sdk-path)" >> $GITHUB_ENV
+
+      - name: Cache macOS native dependencies
+        if: runner.os == 'macOS'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/macos-deps
+          key: macos-deps-${{ matrix.arch }}-${{ env.MACOS_DEPLOYMENT_TARGET }}-${{ hashFiles('scripts/macos-build-deps.sh') }}
+
+      - name: Build gfortran runtime and FFTW for macOS ${{ env.MACOS_DEPLOYMENT_TARGET }}
+        if: runner.os == 'macOS'
+        run: scripts/macos-build-deps.sh ${{ matrix.arch }} "$RUNNER_TEMP/macos-deps" >> $GITHUB_ENV
 
       # Windows: MSYS2 for core DLL build
       - name: Setup MSYS2 (Windows)
@@ -141,6 +151,7 @@ jobs:
           install: >-
             base-devel
             mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-make
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-pkg-config
             mingw-w64-x86_64-fftw
@@ -156,8 +167,15 @@ jobs:
       - name: Build native module (macOS)
         if: runner.os == 'macOS'
         run: |
+          set -o pipefail
           rm -rf build/
-          npx cmake-js compile --arch=${{ matrix.arch }}
+          npx cmake-js compile --arch=${{ matrix.arch }} 2>&1 | tee "$RUNNER_TEMP/native-build.log"
+          # A static archive built for a newer macOS still links, with only a
+          # warning, and the output's minos then understates what it needs.
+          if grep -E "was built for newer '?macOS'? version" "$RUNNER_TEMP/native-build.log"; then
+            echo "::error::Linked object code built for a macOS newer than $MACOSX_DEPLOYMENT_TARGET"
+            exit 1
+          fi
 
       # Build native: Windows Phase 1 - wsjtx_core.dll with MinGW
       - name: Build wsjtx_core.dll (Windows MinGW)
@@ -173,9 +191,10 @@ jobs:
           mingw32-make -j$(nproc)
 
           # Generate MSVC-compatible import library
+          # The .def comes from the linker (--output-def in CMakeLists.txt).
           cp Release/libwsjtx_core.dll Release/wsjtx_core.dll
-          gendef Release/wsjtx_core.dll
-          dlltool -d wsjtx_core.def -l Release/wsjtx_core.lib -D wsjtx_core.dll
+          grep -q "wsjtx_" Release/wsjtx_core.def || { echo "::error::wsjtx_core.def has no wsjtx_ exports"; cat Release/wsjtx_core.def; exit 1; }
+          dlltool -d Release/wsjtx_core.def -l Release/wsjtx_core.lib -D wsjtx_core.dll
           cp ../native/wsjtx_c_api.h Release/
 
       # Build native: Windows Phase 2 - .node with MSVC
@@ -193,9 +212,13 @@ jobs:
           cp build-core/Release/wsjtx_core.dll build/Release/
 
       # Test
+      # The full suite includes real FT8/FT4 encode→decode round trips, which
+      # exercise the statically linked FFTW and Fortran runtime.
       - name: Run tests (macOS)
         if: runner.os == 'macOS'
-        run: npm test
+        run: |
+          npm test
+          node --test dist/test/wsjtx.test.js
 
       - name: Run tests (Windows)
         if: runner.os == 'Windows'
@@ -206,60 +229,20 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           TARGET_DIR="prebuilds/${{ matrix.platform }}-${{ matrix.arch }}"
-          mkdir -p "$TARGET_DIR"
-          cp build/Release/wsjtx_lib_nodejs.node "$TARGET_DIR/"
-          NODE_FILE="$TARGET_DIR/wsjtx_lib_nodejs.node"
+          rm -rf "$TARGET_DIR" && mkdir -p "$TARGET_DIR"
+          # FFTW and the Fortran runtime are linked statically, so the prebuild
+          # is exactly these two files; .node finds the dylib via @loader_path.
+          cp build/Release/wsjtx_lib_nodejs.node build/Release/libwsjtx_core.dylib "$TARGET_DIR/"
 
-          # Bundle dylibs (dylibbundler copies dependencies automatically)
-          BREW_PREFIX=$(brew --prefix 2>/dev/null || echo "/opt/homebrew")
-          SP_ARGS="-s build/Release"
-          for p in "$BREW_PREFIX/opt/fftw/lib" "$BREW_PREFIX/opt/gcc@14/lib/gcc/14" \
-                   "$BREW_PREFIX/opt/gcc/lib/gcc/current" "$BREW_PREFIX/Cellar/fftw"/*/lib \
-                   "$BREW_PREFIX/Cellar/gcc"/*/lib/gcc/current; do
-            [ -d "$p" ] && SP_ARGS="$SP_ARGS -s $p"
+          for f in "$TARGET_DIR"/*.node "$TARGET_DIR"/*.dylib; do
+            codesign --force --preserve-metadata=entitlements,requirements,flags,runtime --sign - "$f"
           done
-          # dylibbundler follows transitive deps: .node → libwsjtx_core.dylib → fftw, gfortran, etc.
-          dylibbundler -x "$NODE_FILE" -d "$TARGET_DIR" -p "@loader_path/" $SP_ARGS -b -of
 
-          # dylibbundler can append the same LC_RPATH more than once when
-          # transitive dependencies already carry matching rpaths. Keep the
-          # packaged Mach-O files deterministic and easy to re-sign downstream.
-          python3 - <<'PY'
-          import subprocess
-          from pathlib import Path
-
-          target = Path("prebuilds/${{ matrix.platform }}-${{ matrix.arch }}")
-          files = [target / "wsjtx_lib_nodejs.node", *sorted(target.glob("*.dylib"))]
-
-          def rpaths(path):
-              out = subprocess.check_output(["otool", "-l", str(path)], text=True)
-              paths = []
-              lines = out.splitlines()
-              for i, line in enumerate(lines):
-                  if line.strip() == "cmd LC_RPATH":
-                      for j in range(i, min(i + 8, len(lines))):
-                          s = lines[j].strip()
-                          if s.startswith("path "):
-                              paths.append(s.split(" ", 2)[1])
-              return paths
-
-          for file in files:
-              while file.exists():
-                  paths = rpaths(file)
-                  duplicate = next((p for p in paths if paths.count(p) > 1), None)
-                  if duplicate is None:
-                      break
-                  print(f"Deleting duplicate LC_RPATH {duplicate} from {file}")
-                  subprocess.check_call(["install_name_tool", "-delete_rpath", duplicate, str(file)])
-          PY
-
-          for f in "$NODE_FILE" "$TARGET_DIR"/*.dylib; do
-            [ -f "$f" ] || continue
-            codesign --force --deep --preserve-metadata=entitlements,requirements,flags,runtime --sign - "$f"
-          done
+          scripts/check-macos-prebuild.sh "$TARGET_DIR" "$MACOSX_DEPLOYMENT_TARGET"
 
           echo '{}' | jq --arg p "${{ matrix.platform }}" --arg a "${{ matrix.arch }}" \
-            '{platform: $p, arch: $a, build_time: now | todate}' > "$TARGET_DIR/build-info.json"
+            --arg m "$MACOSX_DEPLOYMENT_TARGET" \
+            '{platform: $p, arch: $a, macos_min: $m, build_time: now | todate}' > "$TARGET_DIR/build-info.json"
           ls -la "$TARGET_DIR"
 
       - name: Package prebuilds (Windows)
