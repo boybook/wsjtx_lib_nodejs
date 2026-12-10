@@ -191,9 +191,10 @@ jobs:
           mingw32-make -j$(nproc)
 
           # Generate MSVC-compatible import library
+          # The .def comes from the linker (--output-def in CMakeLists.txt).
           cp Release/libwsjtx_core.dll Release/wsjtx_core.dll
-          gendef Release/wsjtx_core.dll
-          dlltool -d wsjtx_core.def -l Release/wsjtx_core.lib -D wsjtx_core.dll
+          grep -q "wsjtx_" Release/wsjtx_core.def || { echo "::error::wsjtx_core.def has no wsjtx_ exports"; cat Release/wsjtx_core.def; exit 1; }
+          dlltool -d Release/wsjtx_core.def -l Release/wsjtx_core.lib -D wsjtx_core.dll
           cp ../native/wsjtx_c_api.h Release/
 
       # Build native: Windows Phase 2 - .node with MSVC

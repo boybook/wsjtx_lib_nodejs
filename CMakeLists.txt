@@ -321,9 +321,13 @@ elseif(WIN32)
     # Static-link ALL non-system dependencies so wsjtx_core.dll only depends
     # on Windows system DLLs (KERNEL32.dll, msvcrt.dll). This prevents DLL
     # conflicts when the user's PATH contains a different MinGW installation.
+    # The linker also writes the DLL's export table as a .def file, from which
+    # CI makes the MSVC import library used by the .node build. MSYS2 no
+    # longer ships gendef for MINGW64.
     target_link_options(wsjtx_core PRIVATE
         -static-libgcc
         -static-libstdc++
+        "-Wl,--output-def,${CMAKE_BINARY_DIR}/Release/wsjtx_core.def"
     )
     target_link_libraries(wsjtx_core PRIVATE
         -Wl,-Bstatic
